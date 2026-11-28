@@ -1,0 +1,8 @@
+temp_audio.wav
+example.wav
+Ravedess dataset/
+voicerisk-final/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
