@@ -44,9 +44,11 @@ def get_anchor_embeddings():
     safe_embs = smodel.encode(SAFE_ANCHORS,  convert_to_tensor=True)
     return risk_embs, safe_embs
 
-def transcribe(audio_path: str) -> str:
+def transcribe(audio: np.ndarray, sr: int = 16000) -> str:
+    import torch
     model = load_whisper()
-    result = model.transcribe(audio_path, fp16=False)
+    audio_t = torch.from_numpy(audio.astype(np.float32))
+    result = model.transcribe(audio_t, fp16=False)
     return result["text"].strip()
 
 def content_risk_score(transcript: str) -> dict:

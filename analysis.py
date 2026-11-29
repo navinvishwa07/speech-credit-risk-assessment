@@ -54,14 +54,8 @@ def run_inference(audio, sr):
     feats = extract_signal_features(audio, sr)
     sig_score, sig_reasons = signal_stress_score(feats)
 
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-        sf.write(f.name, audio, sr)
-        tmp_path = f.name
-    try:
-        transcript = transcribe(tmp_path)
-        C          = content_risk_score(transcript)
-    finally:
-        os.unlink(tmp_path)
+    transcript = transcribe(audio, sr)
+    C          = content_risk_score(transcript)
 
     blended    = combine_all(model_probs, sig_score, C["score"])
     final_pred = int(blended.argmax())
