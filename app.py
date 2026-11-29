@@ -1,133 +1,129 @@
 import streamlit as st
 import numpy as np
 import soundfile as sf
-import io
-from analysis import (
-    run_inference, ID2LABEL, EMOTION_MAP,
-    EMOJI, RECOMMEND, ACTION,
-)
-from content_analysis import RISK_ANCHORS, SAFE_ANCHORS
+import io, os, tempfile
 
+from analysis import run_inference, ID2LABEL, EMOTION_MAP, EMOJI
+
+st.set_page_config(page_title="Speech Credit Risk Assessor", page_icon="🎙️", layout="centered")
 st.title("🎙️ Speech-Based Credit Risk Assessor")
-st.markdown("Three-stage analysis: **vocal emotion** × **acoustic signals** × **semantic content + NLI risk classification**")
-st.caption("wav2vec2 + signal analysis + Whisper + sentence-transformers + BART-MNLI · CDS301 Deep Learning, Sai University 2026")
-st.divider()
+st.caption(
+    "Three-stage analysis: vocal emotion × acoustic signals × semantic content + NLI risk classification\n\n"
+    "wav2vec2 + signal analysis + Whisper + sentence-transformers + cross-encoder NLI  ·  "
+    "CDS301 Deep Learning, Sai University 2026"
+)
 
-mode = st.radio("Input method", ["📁 Upload .wav file", "🎤 Record voice"], horizontal=True)
-audio_data, sr_data = None, None
+st.subheader("Input method")
+mode = st.radio("", ["📁 Upload .wav file", "🎤 Record voice"], horizontal=True, label_visibility="collapsed")
+
+audio_data, sr = None, 16000
 
 if mode == "📁 Upload .wav file":
     uploaded = st.file_uploader("Upload a .wav file (3–5 seconds)", type=["wav"])
     if uploaded:
-        st.audio(uploaded, format="audio/wav")
-        audio_data, sr_data = sf.read(io.BytesIO(uploaded.read()))
-
-elif mode == "🎤 Record voice":
-    st.info("Speak naturally for 3–5 seconds about your financial situation.")
-    recorded = st.audio_input("Record your voice")
-    if recorded:
-        st.audio(recorded, format="audio/wav")
-        audio_data, sr_data = sf.read(io.BytesIO(recorded.read()))
+        audio_data, sr = sf.read(io.BytesIO(uploaded.read()))
+        if audio_data.ndim > 1:
+            audio_data = audio_data.mean(axis=1)
+        audio_data = audio_data.astype(np.float32)
+else:
+    st.write("Speak naturally for 3–5 seconds about your financial situation.")
+    mic = st.audio_input("Record your voice")
+    if mic:
+        audio_data, sr = sf.read(io.BytesIO(mic.read()))
+        if audio_data.ndim > 1:
+            audio_data = audio_data.mean(axis=1)
+        audio_data = audio_data.astype(np.float32)
 
 if audio_data is not None:
-    with st.spinner("Running three-stage analysis..."):
-        R = run_inference(audio_data, sr_data)
+    with st.spinner("Analysing…"):
+        result = run_inference(audio_data, sr)
 
-    pred       = R["pred"]
-    confidence = float(R["blended"][pred]) * 100
-    C          = R["content"]
+    if "error" in result:
+        st.error(result["error"])
+        st.stop()
 
-    st.divider()
-    st.subheader(f"{EMOJI[pred]} Final Result: {ID2LABEL[pred]}")
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Stress Classification", ID2LABEL[pred])
-    c2.metric("Blended Confidence",    f"{confidence:.1f}%")
-    c3.metric("Audio Duration",        f"{R['duration']:.2f}s")
-
-    st.info(RECOMMEND[pred])
-
-    st.subheader("📋 Recommended Next Steps")
-    for step in ACTION[pred]:
-        st.markdown(f"- {step}")
+    final_pred  = result["final_pred"]
+    confidence  = result["confidence"]
+    wav_pred    = result["wav_pred"]
+    feats       = result["feats"]
+    sig_score   = result["sig_score"]
+    sig_reasons = result["sig_reasons"]
+    C           = result["content"]
+    duration    = result["duration"]
 
     st.divider()
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Stress Classification", ID2LABEL[final_pred])
+    col2.metric("Blended Confidence",    f"{confidence*100:.1f}%")
+    col3.metric("Audio Duration",        f"{duration:.2f}s")
+
+    emoji = EMOJI[final_pred]
+    if final_pred == 2:
+        st.error(f"{emoji} **Final Result: {ID2LABEL[final_pred]}**")
+        st.warning("🔴 **High Risk — Escalate to manual review**")
+        st.markdown("**📋 Recommended Next Steps**\n- Flag for senior loan officer\n- Request collateral documents\n- Do not auto-approve")
+    elif final_pred == 1:
+        st.warning(f"{emoji} **Final Result: {ID2LABEL[final_pred]}**")
+        st.info("🟡 **Medium Risk — Additional verification required**")
+        st.markdown("**📋 Recommended Next Steps**\n- Request income proof\n- Verify employment status\n- Run credit bureau check")
+    else:
+        st.success(f"{emoji} **Final Result: {ID2LABEL[final_pred]}**")
+        st.success("🟢 **Low Risk — Proceed with standard process**")
+        st.markdown("**📋 Recommended Next Steps**\n- Proceed with standard KYC\n- Auto-approval eligible\n- Standard interest rate")
+
     st.subheader("🔬 Three-Stage Analysis")
 
-    with st.expander("Stage 1 — Vocal Emotion Model (wav2vec2)  ·  30% weight", expanded=True):
+    with st.expander("Stage 1 — Vocal Emotion Model (wav2vec2) · 30% weight", expanded=True):
         st.caption("Classifies emotional affect from raw audio waveform representations")
-        for i, label in enumerate(["Low Stress", "Medium Stress", "High Stress"]):
-            pct  = float(R["model_probs"][i]) * 100
-            bold = "**" if i == int(np.argmax(R["model_probs"])) else ""
-            st.write(f"{EMOJI[i]} {bold}{label}{bold} — {pct:.1f}%")
-            st.progress(float(R["model_probs"][i]))
-        st.caption(f"Emotion detected: *{EMOTION_MAP[int(np.argmax(R['model_probs']))]}*")
+        mp = result["model_probs"]
+        for i, label in {0: "🟢 Low Stress", 1: "🟡 Medium Stress", 2: "🔴 High Stress"}.items():
+            st.write(f"{label} — {mp[i]*100:.1f}%")
+        st.write(f"**Emotion detected:** {EMOTION_MAP[wav_pred]}")
 
-    with st.expander("Stage 2 — Acoustic Signal Analysis  ·  20% weight", expanded=True):
+    with st.expander("Stage 2 — Acoustic Signal Analysis · 20% weight", expanded=True):
         st.caption("Physics-based stress markers — pitch, pauses, energy, spectral flux")
-        feats = R["feats"]
-        c1, c2 = st.columns(2)
-        c1.metric("Pitch Variability",   f"{feats['pitch_variance']:.3f}")
-        c1.metric("Pause Ratio",         f"{feats['pause_ratio']:.1%}")
-        c2.metric("Energy Variance",     f"{feats['energy_variance']:.3f}")
-        c2.metric("Spectral Flux",       f"{feats['spectral_flux']:.2f}")
-        st.metric("Signal Stress Score", f"{R['signal_score']:.2f} / 1.00")
-        if R["signal_flags"]:
-            st.warning("Acoustic stress indicators detected:")
-            for flag in R["signal_flags"]:
-                st.markdown(f"  - {flag}")
-        else:
-            st.success("No significant acoustic stress markers")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Pitch Variability", f"{feats['pitch_variance']:.3f}")
+        c2.metric("Pause Ratio",       f"{feats['pause_ratio']*100:.1f}%")
+        c3.metric("Energy Variance",   f"{feats['energy_variance']:.3f}")
+        c4.metric("Spectral Flux",     f"{feats['spectral_flux']:.2f}")
+        st.write(f"**Signal Stress Score:** {sig_score:.2f} / 1.00")
+        if sig_reasons:
+            st.write("**Acoustic stress indicators detected:**")
+            for r in sig_reasons:
+                st.write(f"- {r}")
 
-    with st.expander("Stage 3 — Semantic Content + NLI Risk Classification  ·  50% weight", expanded=True):
+    with st.expander("Stage 3 — Semantic Content + NLI Risk Classification · 50% weight", expanded=True):
         st.caption("What you said — meaning via embeddings + zero-shot NLI financial risk classification")
-        st.markdown(f"**Transcript:** *\"{R['transcript']}\"*")
-        st.divider()
+        st.write(f"**Transcript:** \"{C['transcript']}\"")
 
-        col1, col2 = st.columns(2)
-        with col1:
-            st.markdown("**Semantic Risk Analysis**")
-            st.caption("Cosine similarity to financial risk/safety concept embeddings")
-            st.metric("Similarity to Risk Situations", f"{C['avg_risk_sim']:.3f}")
-            st.metric("Similarity to Safe Situations", f"{C['avg_safe_sim']:.3f}")
-            st.metric("Semantic Risk Score",           f"{C['semantic_score']:.3f} / 1.00")
+        st.markdown("#### Semantic Risk Analysis")
+        st.caption("Cosine similarity to financial risk/safety concept embeddings")
+        s1, s2 = st.columns(2)
+        s1.metric("Similarity to Risk Situations", f"{C['avg_risk_sim']:.3f}")
+        s2.metric("Similarity to Safe Situations",  f"{C['avg_safe_sim']:.3f}")
+        st.write(f"**Semantic Risk Score:** {C['semantic_score']:.3f} / 1.00")
+
+        if C["risk_sims"]:
+            from content_analysis import RISK_ANCHORS, SAFE_ANCHORS
             top_risk_idx = int(np.argmax(C["risk_sims"]))
             top_safe_idx = int(np.argmax(C["safe_sims"]))
-            st.caption(f"Closest risk match: *\"{RISK_ANCHORS[top_risk_idx]}\"* ({C['top_risk_sim']:.3f})")
-            st.caption(f"Closest safe match: *\"{SAFE_ANCHORS[top_safe_idx]}\"* ({C['top_safe_sim']:.3f})")
+            st.caption(f"Closest risk match: \"{RISK_ANCHORS[top_risk_idx]}\" ({C['top_risk_sim']:.3f})")
+            st.caption(f"Closest safe match: \"{SAFE_ANCHORS[top_safe_idx]}\" ({C['top_safe_sim']:.3f})")
 
-        with col2:
-            st.markdown("**NLI Financial Risk Classification**")
-            st.caption("Zero-shot — understands financial meaning, not just polarity")
-            st.metric("🔴 High Risk probability",    f"{C['nli_high']:.3f}")
-            st.metric("🟡 Medium Risk probability",  f"{C['nli_medium']:.3f}")
-            st.metric("🟢 Low Risk probability",     f"{C['nli_low']:.3f}")
-            st.metric("NLI Risk Score",              f"{C['nli_score']:.3f} / 1.00")
+        st.markdown("#### NLI Financial Risk Classification")
+        st.caption("Zero-shot cross-encoder NLI — understands financial meaning, not just polarity")
+        n1, n2, n3 = st.columns(3)
+        n1.metric("🔴 High Risk",   f"{C['nli_high']:.3f}")
+        n2.metric("🟡 Medium Risk", f"{C['nli_medium']:.3f}")
+        n3.metric("🟢 Low Risk",    f"{C['nli_low']:.3f}")
+        st.write(f"**NLI Risk Score:** {C['nli_score']:.3f} / 1.00")
+        st.write(f"**Combined Content Score:** {C['score']:.3f} / 1.00")
 
-        st.divider()
-        st.metric("Combined Content Risk Score", f"{C['score']:.3f} / 1.00")
-        st.caption("50% semantic embeddings + 50% NLI classification")
-
-    st.divider()
-    st.subheader("⚖️ Final Blended Probabilities")
-    st.caption("30% vocal model · 20% acoustic signal · 50% semantic content")
-    for i, label in enumerate(["Low Stress", "Medium Stress", "High Stress"]):
-        pct  = float(R["blended"][i]) * 100
-        bold = "**" if i == pred else ""
-        st.write(f"{EMOJI[i]} {bold}{label}{bold} — {pct:.1f}%")
-        st.progress(float(R["blended"][i]))
-
-    with st.expander("ℹ️ About this pipeline"):
-        st.markdown("""
-        **Stage 1 — Wav2Vec2 (30%):** Fine-tuned on RAVDESS. Classifies vocal affect from raw waveform.
-
-        **Stage 2 — Signal Analysis (20%):** Pitch variability, pause ratio, energy variance, spectral flux — pure audio physics.
-
-        **Stage 3 — Semantic + NLI (50%):**
-        - **Whisper** transcribes speech to text
-        - **all-MiniLM-L6-v2** embeds transcript, computes cosine similarity to financial risk/safety concept anchors
-        - **BART-MNLI** zero-shot classification: given the transcript, it scores probability of "high credit risk", "medium credit risk", "low credit risk" — understands financial meaning, not just positive/negative polarity
-        - Blended 50/50 into final content risk score
-
-        "I need a loan but have no job and no income" → NLI correctly scores this as high credit risk even though the sentence is grammatically polite.
-        """)
+        st.markdown("#### Why NLI?")
+        st.info(
+            "Unlike sentiment analysis (positive/negative), NLI evaluates whether a statement "
+            "entails a financial risk hypothesis. "
+            "\"I need a loan but have no job and no income\" → correctly scored as high credit risk "
+            "even though the sentence is grammatically neutral."
+        )

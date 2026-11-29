@@ -1,7 +1,6 @@
 import numpy as np
 import streamlit as st
-from transformers import pipeline
-from sentence_transformers import SentenceTransformer, util
+from sentence_transformers import SentenceTransformer, CrossEncoder, util
 
 RISK_ANCHORS = [
     "I have no income or financial stability",
@@ -19,10 +18,10 @@ SAFE_ANCHORS = [
     "My financial situation is stable and consistent",
 ]
 
-NLI_LABELS = [
-    "this person is a high credit risk and cannot repay a loan",
-    "this person is a medium credit risk and needs verification",
-    "this person is a low credit risk and can repay a loan",
+NLI_HYPOTHESES = [
+    ("This person is a high credit risk and cannot repay a loan.",   "high"),
+    ("This person is a medium credit risk and needs verification.",  "medium"),
+    ("This person is a low credit risk and can repay a loan.",       "low"),
 ]
 
 @st.cache_resource
@@ -35,12 +34,8 @@ def load_sentence_model():
     return SentenceTransformer("all-MiniLM-L6-v2")
 
 @st.cache_resource
-def load_nli():
-    return pipeline(
-        "zero-shot-classification",
-        model="typeform/distilbart-mnli-12-3",
-        device="cpu",
-    )
+def load_nli_model():
+    return CrossEncoder("cross-encoder/nli-MiniLM2-L6-H768")
 
 @st.cache_resource
 def get_anchor_embeddings():
@@ -66,29 +61,28 @@ def content_risk_score(transcript: str) -> dict:
             "transcript": transcript,
         }
 
-    smodel = load_sentence_model()
-    nli_pipe = load_nli()
+    smodel    = load_sentence_model()
+    nli_model = load_nli_model()
     risk_embs, safe_embs = get_anchor_embeddings()
 
-    t_emb = smodel.encode(transcript, convert_to_tensor=True)
+    t_emb     = smodel.encode(transcript, convert_to_tensor=True)
     risk_sims = util.cos_sim(t_emb, risk_embs)[0].cpu().numpy()
     safe_sims = util.cos_sim(t_emb, safe_embs)[0].cpu().numpy()
 
-    avg_risk_sim = float(risk_sims.mean())
-    avg_safe_sim = float(safe_sims.mean())
-    top_risk_sim = float(risk_sims.max())
-    top_safe_sim = float(safe_sims.max())
-
+    avg_risk_sim   = float(risk_sims.mean())
+    avg_safe_sim   = float(safe_sims.mean())
+    top_risk_sim   = float(risk_sims.max())
+    top_safe_sim   = float(safe_sims.max())
     semantic_score = float(np.clip((avg_risk_sim - avg_safe_sim + 1.0) / 2.0, 0.0, 1.0))
 
-    nli_result = nli_pipe(transcript, NLI_LABELS, multi_label=False)
-    label_score = dict(zip(nli_result["labels"], nli_result["scores"]))
+    pairs  = [(transcript, hyp) for hyp, _ in NLI_HYPOTHESES]
+    logits = nli_model.predict(pairs)
+    entail_scores = np.array([float(l[2]) for l in logits])
+    exp_scores    = np.exp(entail_scores - entail_scores.max())
+    probs         = exp_scores / exp_scores.sum()
 
-    nli_high   = float(label_score.get(NLI_LABELS[0], 0.33))
-    nli_medium = float(label_score.get(NLI_LABELS[1], 0.34))
-    nli_low    = float(label_score.get(NLI_LABELS[2], 0.33))
-
-    nli_score = float(np.clip(nli_high * 1.0 + nli_medium * 0.5 + nli_low * 0.0, 0.0, 1.0))
+    nli_high, nli_medium, nli_low = float(probs[0]), float(probs[1]), float(probs[2])
+    nli_score   = float(np.clip(nli_high * 1.0 + nli_medium * 0.5 + nli_low * 0.0, 0.0, 1.0))
     final_score = float(np.clip(0.50 * semantic_score + 0.50 * nli_score, 0.0, 1.0))
 
     return {
@@ -107,7 +101,7 @@ def content_risk_score(transcript: str) -> dict:
         "transcript":     transcript,
     }
 
-def content_to_probs(score: float):
+def content_to_probs(score: float) -> np.ndarray:
     high   = float(np.clip(score * 1.2, 0.0, 1.0))
     low    = float(np.clip(1.0 - score * 1.5, 0.0, 1.0))
     medium = float(np.clip(1.0 - high - low, 0.0, 1.0))
