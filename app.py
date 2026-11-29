@@ -4,12 +4,13 @@ import soundfile as sf
 import io
 from analysis import (
     run_inference, ID2LABEL, EMOTION_MAP,
-    EMOJI, RECOMMEND, ACTION, RISK_ANCHORS, SAFE_ANCHORS
+    EMOJI, RECOMMEND, ACTION,
 )
+from content_analysis import RISK_ANCHORS, SAFE_ANCHORS
 
 st.title("🎙️ Speech-Based Credit Risk Assessor")
-st.markdown("Three-stage analysis: **vocal emotion** × **acoustic signals** × **semantic content + sentiment**")
-st.caption("wav2vec2 + signal analysis + Whisper + sentence-transformers · CDS301 Deep Learning, Sai University 2026")
+st.markdown("Three-stage analysis: **vocal emotion** × **acoustic signals** × **semantic content + NLI risk classification**")
+st.caption("wav2vec2 + signal analysis + Whisper + sentence-transformers + BART-MNLI · CDS301 Deep Learning, Sai University 2026")
 st.divider()
 
 mode = st.radio("Input method", ["📁 Upload .wav file", "🎤 Record voice"], horizontal=True)
@@ -45,6 +46,7 @@ if audio_data is not None:
     c3.metric("Audio Duration",        f"{R['duration']:.2f}s")
 
     st.info(RECOMMEND[pred])
+
     st.subheader("📋 Recommended Next Steps")
     for step in ACTION[pred]:
         st.markdown(f"- {step}")
@@ -52,8 +54,7 @@ if audio_data is not None:
     st.divider()
     st.subheader("🔬 Three-Stage Analysis")
 
-    # Stage 1
-    with st.expander("Stage 1 — Vocal Emotion Model (wav2vec2)  · 30% weight", expanded=True):
+    with st.expander("Stage 1 — Vocal Emotion Model (wav2vec2)  ·  30% weight", expanded=True):
         st.caption("Classifies emotional affect from raw audio waveform representations")
         for i, label in enumerate(["Low Stress", "Medium Stress", "High Stress"]):
             pct  = float(R["model_probs"][i]) * 100
@@ -62,8 +63,7 @@ if audio_data is not None:
             st.progress(float(R["model_probs"][i]))
         st.caption(f"Emotion detected: *{EMOTION_MAP[int(np.argmax(R['model_probs']))]}*")
 
-    # Stage 2
-    with st.expander("Stage 2 — Acoustic Signal Analysis  · 20% weight", expanded=True):
+    with st.expander("Stage 2 — Acoustic Signal Analysis  ·  20% weight", expanded=True):
         st.caption("Physics-based stress markers — pitch, pauses, energy, spectral flux")
         feats = R["feats"]
         c1, c2 = st.columns(2)
@@ -79,9 +79,8 @@ if audio_data is not None:
         else:
             st.success("No significant acoustic stress markers")
 
-    # Stage 3
-    with st.expander("Stage 3 — Semantic Content + Sentiment  · 50% weight", expanded=True):
-        st.caption("What you said — meaning derived from embeddings, not keyword matching")
+    with st.expander("Stage 3 — Semantic Content + NLI Risk Classification  ·  50% weight", expanded=True):
+        st.caption("What you said — meaning via embeddings + zero-shot NLI financial risk classification")
         st.markdown(f"**Transcript:** *\"{R['transcript']}\"*")
         st.divider()
 
@@ -92,26 +91,23 @@ if audio_data is not None:
             st.metric("Similarity to Risk Situations", f"{C['avg_risk_sim']:.3f}")
             st.metric("Similarity to Safe Situations", f"{C['avg_safe_sim']:.3f}")
             st.metric("Semantic Risk Score",           f"{C['semantic_score']:.3f} / 1.00")
-
-            # Show which anchors matched most
             top_risk_idx = int(np.argmax(C["risk_sims"]))
             top_safe_idx = int(np.argmax(C["safe_sims"]))
             st.caption(f"Closest risk match: *\"{RISK_ANCHORS[top_risk_idx]}\"* ({C['top_risk_sim']:.3f})")
             st.caption(f"Closest safe match: *\"{SAFE_ANCHORS[top_safe_idx]}\"* ({C['top_safe_sim']:.3f})")
 
         with col2:
-            st.markdown("**Sentiment Analysis**")
-            st.caption("Overall emotional polarity of spoken content")
-            sent_emoji = "🔴" if C["sentiment"] == "NEGATIVE" else "🟢"
-            st.metric("Sentiment",        f"{sent_emoji} {C['sentiment']}")
-            st.metric("Polarity Score",   f"{C['sent_conf']:.3f}")
-            st.metric("Sentiment Risk",   f"{C['sentiment_score']:.3f} / 1.00")
+            st.markdown("**NLI Financial Risk Classification**")
+            st.caption("Zero-shot — understands financial meaning, not just polarity")
+            st.metric("🔴 High Risk probability",    f"{C['nli_high']:.3f}")
+            st.metric("🟡 Medium Risk probability",  f"{C['nli_medium']:.3f}")
+            st.metric("🟢 Low Risk probability",     f"{C['nli_low']:.3f}")
+            st.metric("NLI Risk Score",              f"{C['nli_score']:.3f} / 1.00")
 
         st.divider()
         st.metric("Combined Content Risk Score", f"{C['score']:.3f} / 1.00")
-        st.caption("60% semantic meaning + 40% sentiment polarity")
+        st.caption("50% semantic embeddings + 50% NLI classification")
 
-    # Final blend
     st.divider()
     st.subheader("⚖️ Final Blended Probabilities")
     st.caption("30% vocal model · 20% acoustic signal · 50% semantic content")
@@ -125,13 +121,13 @@ if audio_data is not None:
         st.markdown("""
         **Stage 1 — Wav2Vec2 (30%):** Fine-tuned on RAVDESS. Classifies vocal affect from raw waveform.
 
-        **Stage 2 — Signal Analysis (20%):** Pitch variability, pause ratio, energy variance, spectral flux — no training data, pure audio physics.
+        **Stage 2 — Signal Analysis (20%):** Pitch variability, pause ratio, energy variance, spectral flux — pure audio physics.
 
-        **Stage 3 — Semantic + Sentiment (50%):**
+        **Stage 3 — Semantic + NLI (50%):**
         - **Whisper** transcribes speech to text
-        - **Sentence-transformers** (`all-MiniLM-L6-v2`) embeds the transcript and computes cosine similarity to financial risk/safety concept anchors — meaning is derived, not keyword matched
-        - **DistilBERT SST-2** scores sentiment polarity (positive/negative) of the spoken content
-        - Both are blended 60/40 into a content risk score
+        - **all-MiniLM-L6-v2** embeds transcript, computes cosine similarity to financial risk/safety concept anchors
+        - **BART-MNLI** zero-shot classification: given the transcript, it scores probability of "high credit risk", "medium credit risk", "low credit risk" — understands financial meaning, not just positive/negative polarity
+        - Blended 50/50 into final content risk score
 
-        No hardcoded keywords. "I have absolutely nothing" matches risk anchors semantically even if those exact words aren't in a list.
+        "I need a loan but have no job and no income" → NLI correctly scores this as high credit risk even though the sentence is grammatically polite.
         """)
