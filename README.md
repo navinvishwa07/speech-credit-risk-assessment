@@ -1,29 +1,34 @@
 # Speech-Based Credit Risk Assessment
 
-A deep learning system that classifies financial stress from speech using a fine-tuned wav2vec2 Transformer, applied to NBFC loan officer workflows in India.
+AI-powered financial stress detection from voice for NBFC loan officer workflows.
+
+## File Structure
+
+- app.py — Streamlit UI
+- analysis.py — Orchestration and blending
+- signal_analysis.py — Stage 2 acoustic features
+- content_analysis.py — Stage 3 Whisper + embeddings + sentiment
+
+## Architecture
+
+Stage 1: wav2vec2 vocal emotion model (30%)
+Stage 2: Acoustic signal analysis — pitch, pauses, energy, flux (20%)
+Stage 3: Whisper STT + semantic embeddings + DistilBERT sentiment (50%)
+
+No keyword matching. Meaning derived from sentence embeddings.
 
 ## Results
-- Test Accuracy: 91.67%
-- Weighted F1: 0.9164
-- Dataset: RAVDESS (1,440 clips, 24 actors)
-- Architecture: wav2vec2-base fine-tuned for 3-class stress classification
 
-## Stress Classes
-- Low Stress → Proceed
-- Medium Stress → Verify Income Documents  
-- High Stress → Refer for Manual Review
-
-## Stack
-- Model: HuggingFace Transformers (wav2vec2)
-- Frontend: Streamlit
-- Audio: soundfile, scipy
-- Training: PyTorch, Google Colab T4 GPU
+Test Accuracy: 91.67%
+Weighted F1: 0.9164
+Dataset: RAVDESS (1440 clips, 24 actors)
+Model: wav2vec2-base fine-tuned for sequence classification
 
 ## Run Locally
-```bash
-pip install streamlit transformers torch soundfile scipy numpy
-streamlit run app.py
-```
 
-## Project Report
-CDS301 Deep Learning — Sai University, Semester V, 2026-27
+pip install -r requirements.txt
+streamlit run app.py
+
+## Project
+
+CDS301 Deep Learning, Sai University, Semester V, 2026-27
