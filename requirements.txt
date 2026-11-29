@@ -3,4 +3,4 @@ torch
 soundfile
 scipy
 numpy
-gradio
+streamlit
