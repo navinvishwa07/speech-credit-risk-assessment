@@ -38,7 +38,7 @@ def load_sentence_model():
 def load_nli():
     return pipeline(
         "zero-shot-classification",
-        model="facebook/bart-large-mnli",
+        model="typeform/distilbart-mnli-12-3",
         device="cpu",
     )
 
