@@ -4,3 +4,5 @@ soundfile
 scipy
 numpy
 streamlit
+openai-whisper
+sentence-transformers
