@@ -125,14 +125,32 @@ def content_to_probs(score: float) -> np.ndarray:
 NLI_WEIGHT      = 0.7   # share of the Stage 3 distribution taken from NLI directly
 SEMANTIC_WEIGHT = 0.3   # share taken from the embedding-similarity score
 
+# Hand-set from ~10 example sentences; not validated on real applicant speech.
+OFF_TOPIC_SIM   = 0.3   # closest anchor similarity below this -> transcript is off-topic
+BOOST_MED_HIGH  = 0.6   # Stage 3 P(Medium) + P(High) needed for the risk boost
+BOOST_SIM_DIFF  = 0.05  # and avg_risk_sim - avg_safe_sim must reach this (G-sem guard)
+
+def is_off_topic(C: dict) -> bool:
+    """A transcript that resembles none of the risk/safe anchors says nothing about finances."""
+    return max(C["top_risk_sim"], C["top_safe_sim"]) < OFF_TOPIC_SIM
+
 def stage3_probs(C: dict) -> np.ndarray:
     """Stage 3 distribution over [Low, Medium, High].
 
     0.7 * NLI probs (low/medium/high mapped straight across) + 0.3 * content_to_probs
-    of the semantic score. Uniform when no usable transcript was available.
+    of the semantic score. Uniform when there is no usable transcript or it is off-topic
+    (the NLI softmax is relative, so off-topic text otherwise defaults to ~0.6 Medium).
     """
-    if not C.get("available"):
+    if not C.get("available") or is_off_topic(C):
         return np.full(3, 1.0 / 3.0)
     nli   = np.array([C["nli_low"], C["nli_medium"], C["nli_high"]], dtype=float)
     probs = NLI_WEIGHT * nli + SEMANTIC_WEIGHT * content_to_probs(C["semantic_score"])
     return probs / probs.sum()
+
+def content_signals_risk(C: dict, probs: np.ndarray) -> bool:
+    """True when the content clearly points to financial risk: Stage 3 leans Medium/High
+    AND the transcript is semantically closer to the risk anchors than the safe ones."""
+    if not C.get("available") or is_off_topic(C):
+        return False
+    return bool(probs[1] + probs[2] >= BOOST_MED_HIGH
+                and C["avg_risk_sim"] - C["avg_safe_sim"] >= BOOST_SIM_DIFF)

@@ -6,7 +6,8 @@ import torch
 import streamlit as st
 
 from signal_analysis import extract_signal_features, signal_stress_score, trim_silence
-from content_analysis import transcribe, content_risk_score, stage3_probs
+from content_analysis import (transcribe, content_risk_score, stage3_probs,
+                              content_signals_risk, is_off_topic)
 
 MODEL_PATH  = "beanzu/speech-credit-risk-assessment"
 ID2LABEL    = {0: "Low Stress", 1: "Medium Stress", 2: "High Stress"}
@@ -17,6 +18,9 @@ MAX_SECONDS   = 60.0    # longest accepted clip (bounds latency / memory)
 MIN_PEAK      = 1e-3    # below this the clip is treated as silence
 TRAIN_SAMPLES = 64000   # wav2vec2 was fine-tuned on 4.0 s windows at 16 kHz
 EMOJI       = {0: "🟢", 1: "🟡", 2: "🔴"}
+
+BASE_WEIGHTS  = (0.30, 0.20, 0.50)   # Stage 1 / 2 / 3
+BOOST_WEIGHTS = (0.18, 0.12, 0.70)   # when the content clearly signals financial risk
 
 @st.cache_resource
 def load_model():
@@ -53,15 +57,37 @@ def validate_audio(audio, sr):
         return None, "The recording is silent — please check your microphone and try again."
     return audio.astype(np.float32), None
 
-def combine_all(model_probs, signal_score, content_probs):
+def combine_all(model_probs, signal_score, content_probs, weights=BASE_WEIGHTS):
     """Blend Stage 1 probs, the Stage 2 score and the Stage 3 distribution (all [L, M, H])."""
     sig_high   = float(np.clip(signal_score * 1.2, 0.0, 1.0))
     sig_low    = float(np.clip(1.0 - signal_score * 1.5, 0.0, 1.0))
     sig_medium = float(np.clip(1.0 - sig_high - sig_low, 0.0, 1.0))
     sig_probs  = np.array([sig_low, sig_medium, sig_high])
     sig_probs  = sig_probs / sig_probs.sum()
-    blended = 0.30 * model_probs + 0.20 * sig_probs + 0.50 * content_probs
+    w1, w2, w3 = weights
+    blended = w1 * np.asarray(model_probs) + w2 * sig_probs + w3 * np.asarray(content_probs)
     return blended / blended.sum()
+
+def fuse_stages(model_probs, signal_score, C):
+    """Final decision from the three stages.
+
+    Off-topic or missing transcript -> Stage 3 is a uniform 1/3 split.
+    If the content clearly signals risk (content_signals_risk), Stage 3 weight rises to 0.70
+    and the final class is at least Medium. Otherwise the 0.30/0.20/0.50 blend decides.
+    """
+    content_probs = stage3_probs(C)
+    boost   = content_signals_risk(C, content_probs)
+    weights = BOOST_WEIGHTS if boost else BASE_WEIGHTS
+    blended = combine_all(model_probs, signal_score, content_probs, weights)
+    argmax  = int(blended.argmax())
+    final   = max(argmax, 1) if boost else argmax
+    return {
+        "final_pred": final, "confidence": float(blended[final]),
+        "blended_probs": blended.tolist(), "content_probs": content_probs.tolist(),
+        "weights": list(weights), "content_boost": boost,
+        "floor_applied": final != argmax,
+        "off_topic": bool(C.get("available")) and is_off_topic(C),
+    }
 
 def run_inference(audio, sr):
     audio, err = validate_audio(audio, sr)
@@ -110,15 +136,9 @@ def run_inference(audio, sr):
         warnings.append("Content analysis failed, so the content stage was left neutral.")
         C = content_risk_score("")
 
-    content_probs = stage3_probs(C)
-    blended    = combine_all(model_probs, sig_score, content_probs)
-    final_pred = int(blended.argmax())
-    confidence = float(blended[final_pred])
-
     return {
-        "final_pred": final_pred, "confidence": confidence,
-        "blended_probs": blended.tolist(),
+        **fuse_stages(model_probs, sig_score, C),
         "wav_pred": wav_pred, "model_probs": model_probs.tolist(),
         "feats": feats, "sig_score": sig_score, "sig_reasons": sig_reasons,
-        "content": C, "content_probs": content_probs.tolist(), "duration": len(audio) / sr, "warnings": warnings,
+        "content": C, "duration": len(audio) / sr, "warnings": warnings,
     }

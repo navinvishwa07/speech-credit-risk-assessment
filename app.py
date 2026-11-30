@@ -64,6 +64,17 @@ if audio_data is not None:
     col2.metric("Blended Confidence",    f"{confidence*100:.1f}%")
     col3.metric("Audio Duration",        f"{duration:.2f}s")
 
+    w1, w2, w3 = (round(w * 100) for w in result["weights"])
+    if result["content_boost"]:
+        note = ("What you said points to financial risk, so the content stage was weighted "
+                f"{w3}% (voice {w1}%, acoustics {w2}%) and the result is at least Medium.")
+        if result["floor_applied"]:
+            note += " The Medium floor raised the result from Low."
+        st.caption(f"ℹ️ {note}")
+    elif result["off_topic"]:
+        st.caption("ℹ️ The transcript doesn't relate to finances, so the content stage "
+                   "contributes an even 1/3 split and the result rests on the voice.")
+
     emoji = EMOJI[final_pred]
     if final_pred == 2:
         st.error(f"{emoji} **Final Result: {ID2LABEL[final_pred]}**")
@@ -80,14 +91,14 @@ if audio_data is not None:
 
     st.subheader("🔬 Three-Stage Analysis")
 
-    with st.expander("Stage 1 — Vocal Emotion Model (wav2vec2) · 30% weight", expanded=True):
+    with st.expander(f"Stage 1 — Vocal Emotion Model (wav2vec2) · {w1}% weight", expanded=True):
         st.caption("Classifies emotional affect from raw audio waveform representations")
         mp = result["model_probs"]
         for i, label in {0: "🟢 Low Stress", 1: "🟡 Medium Stress", 2: "🔴 High Stress"}.items():
             st.write(f"{label} — {mp[i]*100:.1f}%")
         st.write(f"**Emotion detected:** {EMOTION_MAP[wav_pred]}")
 
-    with st.expander("Stage 2 — Acoustic Signal Analysis · 20% weight", expanded=True):
+    with st.expander(f"Stage 2 — Acoustic Signal Analysis · {w2}% weight", expanded=True):
         st.caption("Physics-based stress markers — pitch, pauses, energy, spectral flux")
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Pitch Variability", f"{feats['pitch_variance']:.3f}")
@@ -100,7 +111,7 @@ if audio_data is not None:
             for r in sig_reasons:
                 st.write(f"- {r}")
 
-    with st.expander("Stage 3 — Semantic Content + NLI Risk Classification · 50% weight", expanded=True):
+    with st.expander(f"Stage 3 — Semantic Content + NLI Risk Classification · {w3}% weight", expanded=True):
         st.caption("What you said — meaning via embeddings + zero-shot NLI financial risk classification")
         st.write(f"**Transcript:** \"{C['transcript']}\"")
 
@@ -130,6 +141,10 @@ if audio_data is not None:
                  f"🟢 Low {cp[0]*100:.1f}% · 🟡 Medium {cp[1]*100:.1f}% · 🔴 High {cp[2]*100:.1f}%")
         if not C.get("available"):
             st.caption("No usable transcript, so Stage 3 contributes an even 1/3 split.")
+        elif result["off_topic"]:
+            st.caption(f"Off-topic: closest anchor similarity "
+                       f"{max(C['top_risk_sim'], C['top_safe_sim']):.3f} is below 0.3, "
+                       "so Stage 3 contributes an even 1/3 split.")
 
         st.markdown("#### Why NLI?")
         st.info(

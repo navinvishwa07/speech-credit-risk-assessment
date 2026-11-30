@@ -271,8 +271,10 @@ def test_entailment_index_reads_model_config():
 
 
 def _content(nli_low, nli_medium, nli_high, semantic, available=True):
+    # on-topic anchor similarities so the off-topic rule does not interfere
     return {"nli_low": nli_low, "nli_medium": nli_medium, "nli_high": nli_high,
-            "semantic_score": semantic, "available": available}
+            "semantic_score": semantic, "available": available,
+            "top_risk_sim": 0.6, "top_safe_sim": 0.6}
 
 
 def test_stage3_uniform_when_unavailable():
@@ -300,3 +302,134 @@ def test_stage3_does_not_use_combined_score():
     a = _content(0.2, 0.6, 0.2, 0.4); a["score"] = 0.0
     b = dict(a, score=1.0)
     np.testing.assert_allclose(content_analysis.stage3_probs(a), content_analysis.stage3_probs(b))
+
+
+# ---------- final Stage 3 design: off-topic rule, G-sem guard, boost + Medium floor ----------
+# Values are the real model outputs for each sentence (rounded), so no model is loaded.
+
+def _measured(nli_h, nli_m, nli_l, sem, avg_r, avg_s, top_r, top_s):
+    return {"available": True, "transcript": "x" * 10, "score": 0.5,
+            "nli_high": nli_h, "nli_medium": nli_m, "nli_low": nli_l, "semantic_score": sem,
+            "avg_risk_sim": avg_r, "avg_safe_sim": avg_s, "top_risk_sim": top_r, "top_safe_sim": top_s}
+
+LOW, MED, HIGH = 0, 1, 2
+CALM  = np.array([0.90, 0.08, 0.02])
+AGIT  = np.array([0.05, 0.25, 0.70])
+SIG_SCORE = 0.2
+
+# id, sentence, measured values, off_topic, boost, min class calm, min class agitated, exact?
+SENTENCES = [
+    ("i1", "Kids are talking by the door.",
+     _measured(0.096, 0.799, 0.106, 0.489, -0.051, -0.030, 0.005, 0.022), True, False, LOW, HIGH),
+    ("i2", "Dogs are sitting by the door!",
+     _measured(0.136, 0.740, 0.124, 0.502, 0.001, -0.004, 0.051, 0.069), True, False, LOW, HIGH),
+    ("i3", "Hello, how are you today?",
+     _measured(0.046, 0.880, 0.074, 0.490, 0.070, 0.091, 0.094, 0.163), True, False, LOW, HIGH),
+    ("i4", "I would like to apply for a small loan.",
+     _measured(0.038, 0.726, 0.236, 0.515, 0.443, 0.413, 0.496, 0.547), False, False, LOW, MED),
+    ("i5", "The weather is nice today.",
+     _measured(0.049, 0.834, 0.117, 0.497, 0.058, 0.063, 0.089, 0.135), True, False, LOW, HIGH),
+    ("1", "I have no job and no income. I have no way of repaying this loan.",
+     _measured(0.329, 0.617, 0.054, 0.583, 0.632, 0.465, 0.727, 0.673), False, True, MED, HIGH),
+    ("2", "I would still like you to offer me a loan despite having no income.",
+     _measured(0.062, 0.843, 0.095, 0.545, 0.535, 0.446, 0.598, 0.670), False, True, MED, MED),
+    ("3", "I am unemployed and have large debts, but I would like a loan.",
+     _measured(0.365, 0.598, 0.037, 0.550, 0.577, 0.476, 0.666, 0.696), False, True, MED, HIGH),
+    ("4", "I have a stable salaried job and savings, I can easily repay.",
+     _measured(0.029, 0.168, 0.803, 0.442, 0.527, 0.643, 0.581, 0.755), False, False, LOW, LOW),
+    ("5", "I work part time and my income varies month to month.",
+     _measured(0.034, 0.927, 0.039, 0.469, 0.297, 0.358, 0.450, 0.536), False, False, LOW, MED),
+]
+# Sentence 3 with a calm voice is a Medium/High near-tie (0.35 vs 0.35): only require >= Medium.
+NEAR_TIES = {("3", "calm")}
+
+
+@pytest.mark.parametrize("sid, text, C, off_topic, boost, calm_cls, agit_cls", SENTENCES,
+                         ids=[s[0] for s in SENTENCES])
+def test_ten_sentences_final_design(sid, text, C, off_topic, boost, calm_cls, agit_cls):
+    for voice, st1, want in (("calm", CALM, calm_cls), ("agit", AGIT, agit_cls)):
+        r = analysis.fuse_stages(st1, SIG_SCORE, C)
+        assert r["off_topic"] is off_topic, (sid, voice)
+        assert r["content_boost"] is boost, (sid, voice)
+        if (sid, voice) in NEAR_TIES:
+            assert r["final_pred"] >= want, (sid, voice, r["blended_probs"])
+        else:
+            assert r["final_pred"] == want, (sid, voice, r["blended_probs"])
+        if off_topic:
+            np.testing.assert_allclose(r["content_probs"], [1 / 3] * 3)
+        if boost:
+            assert r["weights"] == list(analysis.BOOST_WEIGHTS)
+            assert r["final_pred"] >= MED
+        else:
+            assert r["weights"] == list(analysis.BASE_WEIGHTS)
+
+
+def test_irrelevant_sentences_never_get_the_floor():
+    for sid, _, C, *_ in SENTENCES[:5]:
+        for st1 in (CALM, AGIT):
+            r = analysis.fuse_stages(st1, SIG_SCORE, C)
+            assert not r["content_boost"] and not r["floor_applied"], sid
+
+
+def test_calm_voice_risky_sentences_raised_by_boost():
+    # With the base 0.30/0.20/0.50 weights these come out Low (vocal tone dominates);
+    # the 0.70 content weight alone lifts them to Medium, so the floor is not needed.
+    for sid in ("1", "2"):
+        C = next(s[2] for s in SENTENCES if s[0] == sid)
+        plain = analysis.combine_all(CALM, SIG_SCORE, content_analysis.stage3_probs(C))
+        assert int(plain.argmax()) == LOW
+        r = analysis.fuse_stages(CALM, SIG_SCORE, C)
+        assert r["final_pred"] == MED and r["content_boost"] and not r["floor_applied"]
+
+
+def test_floor_raises_low_to_medium_when_boost_weights_are_not_enough():
+    very_calm = np.array([1.0, 0.0, 0.0])
+    C = SENTENCES[5][2]                                   # sentence 1: boost fires
+    blended = analysis.combine_all(very_calm, 0.0, content_analysis.stage3_probs(C),
+                                   analysis.BOOST_WEIGHTS)
+    assert int(np.argmax(blended)) == LOW                 # argmax alone would say Low
+    r = analysis.fuse_stages(very_calm, 0.0, C)
+    assert r["final_pred"] == MED and r["floor_applied"]
+    assert r["confidence"] == pytest.approx(r["blended_probs"][MED])
+
+
+def test_guard_blocks_boost_when_semantics_not_risky():
+    # Stage 3 leans Medium/High (trigger alone would fire) but risk - safe sim = 0.03 < 0.05
+    C = SENTENCES[3][2]                                   # i4, on-topic loan request
+    probs = content_analysis.stage3_probs(C)
+    assert probs[1] + probs[2] >= content_analysis.BOOST_MED_HIGH
+    assert not content_analysis.content_signals_risk(C, probs)
+    for diff, fires in ((0.049, False), (0.051, True)):    # either side of the 0.05 guard
+        C2 = dict(C, avg_risk_sim=C["avg_safe_sim"] + diff)
+        assert content_analysis.content_signals_risk(C2, content_analysis.stage3_probs(C2)) is fires
+
+
+def test_trigger_required_for_boost():
+    # Semantically risky but Stage 3 leans Low -> no boost
+    C = _measured(0.05, 0.10, 0.85, 0.40, 0.60, 0.40, 0.70, 0.50)
+    probs = content_analysis.stage3_probs(C)
+    assert probs[1] + probs[2] < content_analysis.BOOST_MED_HIGH
+    assert not content_analysis.content_signals_risk(C, probs)
+
+
+@pytest.mark.parametrize("top, off", [(0.299, True), (0.30, False), (0.55, False)])
+def test_off_topic_threshold(top, off):
+    C = _measured(0.3, 0.6, 0.1, 0.6, 0.5, 0.3, top, 0.1)
+    assert content_analysis.is_off_topic(C) is off
+    probs = content_analysis.stage3_probs(C)
+    if off:
+        np.testing.assert_allclose(probs, [1 / 3] * 3)
+        assert not content_analysis.content_signals_risk(C, probs)
+
+
+def test_no_transcript_gets_no_boost_or_off_topic_flag():
+    C = real_content_risk_score("")
+    r = analysis.fuse_stages(CALM, SIG_SCORE, C)
+    assert not r["content_boost"] and not r["off_topic"]
+    np.testing.assert_allclose(r["content_probs"], [1 / 3] * 3)
+
+
+def test_boost_weights_sum_to_one_and_keep_stage1_stage2_ratio():
+    w1, w2, w3 = analysis.BOOST_WEIGHTS
+    assert w1 + w2 + w3 == pytest.approx(1.0)
+    assert w1 / w2 == pytest.approx(0.30 / 0.20)
