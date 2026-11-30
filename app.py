@@ -42,6 +42,9 @@ if audio_data is not None:
         st.error(result["error"])
         st.stop()
 
+    for w in result.get("warnings", []):
+        st.warning(w)
+
     final_pred  = result["final_pred"]
     confidence  = result["confidence"]
     wav_pred    = result["wav_pred"]
