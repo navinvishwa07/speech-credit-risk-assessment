@@ -1,14 +1,12 @@
 import numpy as np
-import soundfile as sf
-import tempfile
-import os
+import scipy.signal as sps
 
 from transformers import Wav2Vec2ForSequenceClassification, Wav2Vec2FeatureExtractor
 import torch
 import streamlit as st
 
 from signal_analysis import extract_signal_features, signal_stress_score, trim_silence
-from content_analysis import transcribe, content_risk_score, content_to_probs
+from content_analysis import transcribe, content_risk_score, stage3_probs
 
 MODEL_PATH  = "beanzu/speech-credit-risk-assessment"
 ID2LABEL    = {0: "Low Stress", 1: "Medium Stress", 2: "High Stress"}
@@ -28,29 +26,40 @@ def load_model():
     return model, extractor
 
 def validate_audio(audio, sr):
-    """Return (clean_audio, None) or (None, user_message). Runs before any model call."""
+    """Return (clean_audio, None) or (None, user_message). Runs before any model call.
+
+    clean_audio is mono float32 in [-1, 1] at the original sample rate.
+    """
     if audio is None or not isinstance(audio, np.ndarray) or audio.size == 0:
         return None, "No audio received — please upload or record a clip."
-    if not isinstance(sr, (int, np.integer)) or not (8000 <= sr <= 48000):
+    if isinstance(sr, bool) or not isinstance(sr, (int, np.integer)) or not (8000 <= sr <= 48000):
         return None, "Unsupported sample rate — please use a standard WAV (8–48 kHz)."
     audio = np.asarray(audio, dtype=np.float32)
-    if audio.ndim > 1:
+    if audio.ndim == 2:
+        # soundfile gives (frames, channels); also accept (channels, frames)
+        if audio.shape[0] < audio.shape[1] and audio.shape[0] <= 8:
+            audio = audio.T
         audio = audio.mean(axis=1)
+    elif audio.ndim != 1:
+        return None, "Unsupported audio layout — please upload a mono or stereo WAV."
     if not np.all(np.isfinite(audio)):
         return None, "The audio file is corrupted (contains invalid values)."
     if len(audio) / sr > MAX_SECONDS:
         return None, f"Clip too long — please keep it under {int(MAX_SECONDS)} seconds."
+    peak = float(np.abs(audio).max())
+    if peak > 1.0:                      # integer-range samples -> [-1, 1]
+        audio = audio / (32768.0 if 1.5 < peak <= 32768.0 else peak)
     if float(np.abs(audio).max()) < MIN_PEAK:
         return None, "The recording is silent — please check your microphone and try again."
-    return audio, None
+    return audio.astype(np.float32), None
 
-def combine_all(model_probs, signal_score, content_score):
+def combine_all(model_probs, signal_score, content_probs):
+    """Blend Stage 1 probs, the Stage 2 score and the Stage 3 distribution (all [L, M, H])."""
     sig_high   = float(np.clip(signal_score * 1.2, 0.0, 1.0))
     sig_low    = float(np.clip(1.0 - signal_score * 1.5, 0.0, 1.0))
     sig_medium = float(np.clip(1.0 - sig_high - sig_low, 0.0, 1.0))
     sig_probs  = np.array([sig_low, sig_medium, sig_high])
     sig_probs  = sig_probs / sig_probs.sum()
-    content_probs = content_to_probs(content_score)
     blended = 0.30 * model_probs + 0.20 * sig_probs + 0.50 * content_probs
     return blended / blended.sum()
 
@@ -61,15 +70,11 @@ def run_inference(audio, sr):
 
     audio = trim_silence(audio, sr)
     if len(audio) < sr * MIN_SECONDS:
-        return {"error": "Recording too short after removing silence — please speak for at least 2 seconds."}
+        return {"error": f"Recording too short — less than {MIN_SECONDS} s of sound after "
+                          "removing silence. Please speak for at least 2 seconds."}
     if sr != 16000:
-        import scipy.signal as sps
         audio = sps.resample_poly(audio, 16000, sr).astype(np.float32)
         sr = 16000
-    peak = float(np.abs(audio).max())
-    if peak > 1.0:                      # integer-range audio -> [-1, 1]
-        audio = audio / max(peak, 32768.0 if peak > 1.5 else peak)
-    audio = audio.astype(np.float32)
 
     warnings = []
     try:
@@ -93,14 +98,20 @@ def run_inference(audio, sr):
 
     try:
         transcript = transcribe(audio, sr)
+    except Exception:
+        transcript = ""
+        warnings.append("Speech-to-text failed, so the content stage was left neutral.")
+    else:
+        if len(transcript.strip()) < 3:
+            warnings.append("No speech could be transcribed, so the content stage was left neutral.")
+    try:
         C = content_risk_score(transcript)
     except Exception:
-        warnings.append("Speech-to-text failed, so the content stage used neutral values.")
+        warnings.append("Content analysis failed, so the content stage was left neutral.")
         C = content_risk_score("")
-    if not C.get("transcript"):
-        warnings.append("No speech could be transcribed; the content stage used neutral values.")
 
-    blended    = combine_all(model_probs, sig_score, C["score"])
+    content_probs = stage3_probs(C)
+    blended    = combine_all(model_probs, sig_score, content_probs)
     final_pred = int(blended.argmax())
     confidence = float(blended[final_pred])
 
@@ -109,5 +120,5 @@ def run_inference(audio, sr):
         "blended_probs": blended.tolist(),
         "wav_pred": wav_pred, "model_probs": model_probs.tolist(),
         "feats": feats, "sig_score": sig_score, "sig_reasons": sig_reasons,
-        "content": C, "duration": len(audio) / sr, "warnings": warnings,
+        "content": C, "content_probs": content_probs.tolist(), "duration": len(audio) / sr, "warnings": warnings,
     }

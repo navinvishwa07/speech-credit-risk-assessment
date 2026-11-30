@@ -1,7 +1,7 @@
 import streamlit as st
 import numpy as np
 import soundfile as sf
-import io, os, tempfile
+import io
 
 from analysis import run_inference, ID2LABEL, EMOTION_MAP, EMOJI
 
@@ -14,25 +14,29 @@ st.caption(
 )
 
 st.subheader("Input method")
-mode = st.radio("", ["📁 Upload .wav file", "🎤 Record voice"], horizontal=True, label_visibility="collapsed")
+mode = st.radio("Input method", ["📁 Upload .wav file", "🎤 Record voice"], horizontal=True, label_visibility="collapsed")
 
 audio_data, sr = None, 16000
+
+
+def read_wav(file):
+    """Decode an uploaded/recorded clip; stereo and resampling are handled in validate_audio."""
+    try:
+        return sf.read(io.BytesIO(file.read()), dtype="float32")
+    except Exception:
+        st.error("Could not read this file — please upload a valid .wav recording.")
+        st.stop()
+
 
 if mode == "📁 Upload .wav file":
     uploaded = st.file_uploader("Upload a .wav file (3–5 seconds)", type=["wav"])
     if uploaded:
-        audio_data, sr = sf.read(io.BytesIO(uploaded.read()))
-        if audio_data.ndim > 1:
-            audio_data = audio_data.mean(axis=1)
-        audio_data = audio_data.astype(np.float32)
+        audio_data, sr = read_wav(uploaded)
 else:
     st.write("Speak naturally for 3–5 seconds about your financial situation.")
     mic = st.audio_input("Record your voice")
     if mic:
-        audio_data, sr = sf.read(io.BytesIO(mic.read()))
-        if audio_data.ndim > 1:
-            audio_data = audio_data.mean(axis=1)
-        audio_data = audio_data.astype(np.float32)
+        audio_data, sr = read_wav(mic)
 
 if audio_data is not None:
     with st.spinner("Analysing…"):
@@ -72,7 +76,7 @@ if audio_data is not None:
     else:
         st.success(f"{emoji} **Final Result: {ID2LABEL[final_pred]}**")
         st.success("🟢 **Low Risk — Proceed with standard process**")
-        st.markdown("**📋 Recommended Next Steps**\n- Proceed with standard KYC\n- Auto-approval eligible\n- Standard interest rate")
+        st.markdown("**📋 Recommended Next Steps**\n- Proceed with standard KYC\n- Standard underwriting checks\n- Human review remains required for any adverse decision")
 
     st.subheader("🔬 Three-Stage Analysis")
 
@@ -121,7 +125,11 @@ if audio_data is not None:
         n2.metric("🟡 Medium Risk", f"{C['nli_medium']:.3f}")
         n3.metric("🟢 Low Risk",    f"{C['nli_low']:.3f}")
         st.write(f"**NLI Risk Score:** {C['nli_score']:.3f} / 1.00")
-        st.write(f"**Combined Content Score:** {C['score']:.3f} / 1.00")
+        cp = result["content_probs"]
+        st.write(f"**Stage 3 distribution** (0.7 × NLI + 0.3 × semantic): "
+                 f"🟢 Low {cp[0]*100:.1f}% · 🟡 Medium {cp[1]*100:.1f}% · 🔴 High {cp[2]*100:.1f}%")
+        if not C.get("available"):
+            st.caption("No usable transcript, so Stage 3 contributes an even 1/3 split.")
 
         st.markdown("#### Why NLI?")
         st.info(

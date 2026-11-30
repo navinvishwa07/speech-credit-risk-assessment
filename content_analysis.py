@@ -44,6 +44,16 @@ def get_anchor_embeddings():
     safe_embs = smodel.encode(SAFE_ANCHORS,  convert_to_tensor=True)
     return risk_embs, safe_embs
 
+def entailment_index(nli_model) -> int:
+    """Logit column for 'entailment'. For nli-MiniLM2-L6-H768 the order is
+    contradiction / entailment / neutral, so it is 1, not 2."""
+    id2label = getattr(getattr(nli_model, "config", None), "id2label", None) \
+        or nli_model.model.config.id2label
+    for idx, label in id2label.items():
+        if str(label).lower() == "entailment":
+            return int(idx)
+    raise ValueError(f"NLI model has no 'entailment' label: {id2label}")
+
 def transcribe(audio: np.ndarray, sr: int = 16000) -> str:
     import torch
     model = load_whisper()
@@ -60,7 +70,7 @@ def content_risk_score(transcript: str) -> dict:
             "avg_risk_sim": 0.0, "avg_safe_sim": 0.0,
             "top_risk_sim": 0.0, "top_safe_sim": 0.0,
             "risk_sims": [], "safe_sims": [],
-            "transcript": transcript,
+            "transcript": transcript, "available": False,
         }
 
     smodel    = load_sentence_model()
@@ -79,7 +89,8 @@ def content_risk_score(transcript: str) -> dict:
 
     pairs  = [(transcript, hyp) for hyp, _ in NLI_HYPOTHESES]
     logits = nli_model.predict(pairs)
-    entail_scores = np.array([float(l[2]) for l in logits])
+    entail_idx    = entailment_index(nli_model)
+    entail_scores = np.array([float(l[entail_idx]) for l in logits])
     exp_scores    = np.exp(entail_scores - entail_scores.max())
     probs         = exp_scores / exp_scores.sum()
 
@@ -101,6 +112,7 @@ def content_risk_score(transcript: str) -> dict:
         "risk_sims":      risk_sims.tolist(),
         "safe_sims":      safe_sims.tolist(),
         "transcript":     transcript,
+        "available":      True,
     }
 
 def content_to_probs(score: float) -> np.ndarray:
@@ -108,4 +120,19 @@ def content_to_probs(score: float) -> np.ndarray:
     low    = float(np.clip(1.0 - score * 1.5, 0.0, 1.0))
     medium = float(np.clip(1.0 - high - low, 0.0, 1.0))
     probs  = np.array([low, medium, high])
+    return probs / probs.sum()
+
+NLI_WEIGHT      = 0.7   # share of the Stage 3 distribution taken from NLI directly
+SEMANTIC_WEIGHT = 0.3   # share taken from the embedding-similarity score
+
+def stage3_probs(C: dict) -> np.ndarray:
+    """Stage 3 distribution over [Low, Medium, High].
+
+    0.7 * NLI probs (low/medium/high mapped straight across) + 0.3 * content_to_probs
+    of the semantic score. Uniform when no usable transcript was available.
+    """
+    if not C.get("available"):
+        return np.full(3, 1.0 / 3.0)
+    nli   = np.array([C["nli_low"], C["nli_medium"], C["nli_high"]], dtype=float)
+    probs = NLI_WEIGHT * nli + SEMANTIC_WEIGHT * content_to_probs(C["semantic_score"])
     return probs / probs.sum()
